@@ -1,8 +1,10 @@
 # Aria Plugin 版本信息
 
-1.79.0
-> **发布日期**: 2026-11-11  # minor: audit-executor-pre-dispatch-recovery — 容量前检与受限派发拒绝恢复；详见 CHANGELOG.md
-> **tag 标识**: `v1.79.0`
+1.80.0
+> **发布日期**: 2026-12-16  # minor: review-audit-rubric-defense-balance — 评审与审计量规加防御平衡判据与「提问」小节 (10CG/Aria#274)；详见 CHANGELOG.md
+> **tag 标识**: `v1.80.0`
+> **发布日期(旧)**: 2026-11-11  # minor: audit-executor-pre-dispatch-recovery — 容量前检与受限派发拒绝恢复；详见 CHANGELOG.md
+#
 > **发布日期(旧)**: 2026-11-07  # minor: audit-executor-minimal-repair — 审计执行器与显式可比性守卫；既有周期与原件保全，历史字段读取兼容；详见 CHANGELOG.md
 #
 > **发布日期(旧)**: 2026-10-28  # patch: v1.77.5 secret-guard W10 尺寸误拦收窄 (10CG/aria-plugin#217: >8KB 大命令按增长量在硬截止内完整重判, 放宽条件 x86_64 GNU/Linux bash 5.0-5.3 非 WSL; 真实流量放行 136/137; 套件 831→991 例)
@@ -92,7 +94,7 @@
 ## 版本号
 
 ```
-1.79.0
+1.80.0
 ```
 
 ## 说明

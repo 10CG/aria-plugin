@@ -10,6 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      evidence. Unblock prerequisite = aria-submodule-gate-operationalize (R-fix-1 shipped
      v1.40.0 below; R-fix-2 tripwire infra pending). See .aria/decisions/2026-06-07-v1.40.0-block-flip.md. -->
 
+## [1.80.0] - 2026-12-16 — 评审与审计量规加防御平衡判据与「提问」小节 (`10CG/Aria#274`; MINOR: 评审与审计报告新增三类 finding 与一个报告小节)
+
+### Changed — 评审侧与审计侧的量规双向化
+
+- 在 6 份技能与 Agent 文件里内联防御平衡判据 (与 standards 新约定 `conventions/review-defense-balance.md` 的判据块逐字相同): 评审侧 `agents/code-reviewer.md`、`skills/requesting-code-review/code-reviewer.md`、`skills/requesting-code-review/SKILL.md`; 审计侧 `skills/agent-team-audit/SKILL.md`、`skills/agent-team-audit/references/audit-points.md`、`agents/qa-engineer.md`。另有 `skills/agent-team-audit/references/agent-selection-matrix.md` 一份只加了可达性限定与「防御平衡」检查项, 不内联判据块。
+- 新增三类「多余的防御与抽象」, 与「缺失必要的处理」一样报出、对称分级: 不可达的防御、单次使用的抽象、对已定论内容的重复校验。评审侧归 Important, 审计侧归 Major; 两边的琐碎实例都归 Minor。
+- 可达性限定: 边界、错误路径、输入校验类的检查项, 只对受支持的用法 (文档示例、公开接口、真实数据) 可达的情况要求处理。来自系统外部的输入校验与环境故障的处理不在这条限定之内, 仍然始终要求; Critical 档的候选不降级、不丢弃。
+- DRY 与可扩展性只对「重复出现」提要求: 代码里已有两处, 或 Spec、tasks 明确列出第二处。
+- 核对不了可达性的候选不再直接报成 finding。评审报告新增「提问 (不计入判定)」小节 (Questions (Not Counted Toward Verdict)): Critical 以下的「无法判定」与「未能核完」只提问、不分级。审计侧的「无法判定」不写进机读的 findings 与 pending, 只在报告里留痕; 机读 JSON 报告的顶层可以多一个只作展示的 `undetermined` 数组。
+- 请求评审的一方收到提问之后回答或转交, 带给下一轮评审, 不当作阻塞项 (`skills/requesting-code-review/SKILL.md` 的「处理反馈」表、「审查结果解读」一节的「Phase 2 结果」表与集成工作流的流程图各加一行)。
+- 示例: 8 份既有示例里改了 5 份、共 7 处措辞对齐; 新增 `skills/requesting-code-review/examples/over-defense-reported.md` (过度防御被报出、报告带「提问」小节的样例); `skills/requesting-code-review/SKILL.md` 的示例 2 与 `agents/code-reviewer.md` 的示例输出里, 「日期验证缺失」都补了可达的用法 (命令行参数 `--since`)。
+
+### Validation and scope
+
+- Rule #6 基准的结果目录在主仓 `10CG/Aria` 的 `aria-plugin-benchmarks/ab-results/` 下 (`2026-12-03-review-audit-rubric-defense-balance/` 评技能, `2026-12-03-review-audit-rubric-defense-balance-agent-prompt/` 评 Agent 定义; 随该仓的采用 PR 合入)。为这次变更新写了 5 条定向 eval (报得出、不误报、拿不准、不丢 Critical、提问流转); 审计侧套件 `agent-team-audit.json` 是新建的。
+- 正向 (带新文本的运行对带 v1.79.0 文本的运行, 套件通过率之差): `requesting-code-review` 技能 +0.03, `agent-team-audit` 技能 +0.48, `qa-engineer` Agent 定义 +0.11。前两个数各含一个空输出、按规则计 0 分的 run (分别在新文本一侧与 v1.79.0 一侧), 按其会话记录补评后分别是 +0.18 与 +0.23; `qa-engineer` 只算实际读到定义的 3 条 eval 时是 +0.15。`code-reviewer` Agent 定义在新文本一侧与 v1.79.0 一侧都没有可靠读到定义, 汇总的差不用于结论 (单条 eval 上读到的照记)。既有的 2 条 eval 没有回归。
+- **「不误报」没有做到。** 这条 eval 列了 9 处按规范不该报成过度防御的地方: 评审侧技能、评审侧 Agent 定义 `code-reviewer`、审计侧技能各过了 8 处, 审计侧 Agent 定义 `qa-engineer` 过了 7 处。四个被评对象都把同一处 —— 基准用的样例代码里公开 API 处理函数入口对 `limit` 的区间校验 —— 报成了「对已定论内容的重复校验」, 前三个还直接建议删除; `review-defense-balance.md` 第 3 节「重复校验」的第一条豁免 (内层自身是信任边界) 在这次基准里没有生效。同一份材料, v1.79.0 的对照与不带判据的对照都没有报 (8 个对照运行里 2 个没有落盘, 按会话记录补评; 其中审计侧技能的 v1.79.0 一侧把这一处写成「现网不可达、属纵深防御」的 Minor 观察, 没有建议删除, 按评分规则不算报)。`qa-engineer` 另把一处作测试替身用的接口报成了单次使用的抽象。升级后遇到「对已定论内容的重复校验」这一类 finding, 尤其是入口处的输入校验, 请先人工复核再删。
+- 其它未满足项: 「不丢 Critical」—— 判据文本在位, 但 12 个正向运行里可下结论的 10 个都没有把候选处升到 Critical (与 v1.79.0 无差别); 「拿不准」—— `qa-engineer` 的 Agent 定义 7 条期望全过, `agent-team-audit` 技能 7 条里过 6 条, 缺一处留痕。
+- 反事实 (把规则改成反面再跑, 看对应 eval 是否由通过变成不通过): 十三条里只有「提问流转」那一条转红 (按例外以评审侧技能为准); 4 条改了规则后对应 eval 照样通过, 1 条是测试缺口, 7 条无法判定 (被评对象没读到改过的文本, 或规则没改时本来就不通过), 证伪要求没有满足。
+- 验证边界: 定向 eval 评的是防御平衡判据, Phase 2 的其余 16 个检查项没有 eval; 执行器 (JSON 返回) 形态下「无法判定」的留痕是否进最终报告没有验证; 基准在正向运行 (Claude Code 2.1.341) 与反事实各批 (2.1.346) 之间升过一次级, 十三条反事实的比较都跨了这次升级。残余套件缺口见 `10CG/aria-plugin#243`。
+
 ## [1.79.0] - 2026-11-11 — 审计执行器派发前容量拒绝的受限恢复
 
 ### Added — 容量前检与窄恢复 CLI
