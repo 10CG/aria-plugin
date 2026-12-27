@@ -2,7 +2,7 @@
 
 # Aria Plugin
 
-> **Version**: 1.80.0 | **Released**: 2026-12-16
+> **Version**: 1.80.1 | **Released**: 2026-12-27
 >
 > AI-DDD methodology plugin for Claude Code — 36 user-facing Skills + 7 internal + 11 Agents + 5 Hooks (incl. default secret-guard)
 

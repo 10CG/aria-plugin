@@ -10,6 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      evidence. Unblock prerequisite = aria-submodule-gate-operationalize (R-fix-1 shipped
      v1.40.0 below; R-fix-2 tripwire infra pending). See .aria/decisions/2026-06-07-v1.40.0-block-flip.md. -->
 
+## [1.80.1] - 2026-12-27 — state-scanner 按分支批量读取交接 + secret-scan 无命中快速路径 (`10CG/aria-plugin#244`; PATCH: 两处性能修复, 快照内容与告警输出不变; 并入前补上批量读取在特殊文件名下错位的修复)
+
+### Performance — state-scanner 的多分支交接扫描, 与 secret-scan 的逐模式循环
+
+- `state-scanner` 的 `handoff_multibranch` 采集器: 交接文件的内容由「每份文件一次 `git show`」改为「每条分支一次 `git cat-file --batch`」(`_prefetch_file_contents`); 批量没有交付的文件仍逐文件读取, 错误种类与文案不变。旧交接 (无 frontmatter) 的提交日期仍是每文件一次 `git log -1 -- <path>`, 同一条分支的查询用 8 个线程并行 — 没有改成整目录查询: 按路径简化的历史在合并提交处会给出不同的提交 (测试里有一段可复现的历史)。AC-5 自洽性检查在远端分支头被 git 证明是 HEAD 的祖先时, 不再逐轨道各跑两次探测 (`offenders` 不变; `inconclusive` 只在一个方向上变, 刚被证明可读的 ref 上失败的 `git log -1` 不再报)。
+- `hooks/secret-scan.sh`: 逐模式循环之前先用一次 `grep -qE` (37 条模式各作为一个 `-e`) 判断有没有行可能命中; 没有时直接 `exit 0`, 与循环跑完后的静默退出是同一条路。探测失败 (rc 2) 或谎报命中都照旧跑循环。
+- 快照内容不变: 去掉时间戳类字段后与改动前逐字段相同 (Windows 10 / git 2.51; 一个有 1928 份交接、11 条远端分支的仓库, 修复提交之后又对照一次)。
+
+### Fixed — 并入前审核补上的一个批量读取缺陷
+
+- 交接文件名中间含回车或换行时, 批量请求 (一个文件一行) 被拆成两行, 应答按请求顺序对齐后整体错位, 后面的文件拿到别的内容 — 改动前只是那一个文件报 unreadable, 改动后报错面逐字相同、从快照上看不出。这类名字现在不进批量请求, 照旧逐文件读取 (`_breaks_the_request`)。回归测试 3 条, 在修复前的代码上是红的。
+
+### Validation and scope
+
+- 数字 (Windows 10, 取自两个提交的说明): `scan.py` 一轮 107 秒 → 14 秒 (同一仓库; 机器上同时有别的测试在跑; 发布前复测 18 秒与 39 秒各一次, 随负载变), git 子进程 2880 → 500; `secret-scan.sh` 处理一段干净的输出 4.9 秒 → 0.9 秒, 调 grep 37 次 → 1 次。
+- 测试 (Linux, Debian 12 / git 2.39): state-scanner 全量 1667 → 1707 条, 未通过清单改动前后相同 (1 失败 1 错误, 均为既有的 `test_normalize_snapshot`); 新增 `test_handoff_multibranch_prefetch.py` 24 条, `test_common.py` 加 9 条, `test_scan_integration.py` 加 7 条。`secret-scan.test.sh` 129 → 132, 全过。
+- 差分 (改动前后两版 hook 喂同一份输入, 比 rc、stdout、stderr): Linux 上 171 个样本输出完全相同, 其中 50 个阳性样本让 37 条模式与 PEM 预检都走到了有命中的路径。Windows (Git Bash, grep 3.0) 上探针与逐模式循环的判定在 174 个正文文件上完全一致; 两版 hook 在 57 个样本上输出相同 (stderr 只差 bash 警告里的脚本行号)。
+- **Windows 上没有重跑的**: 修复提交 `e92b2d5` 之后没有重跑 state-scanner 全量 (只跑了新测试模块 24 条, 与真实仓库的一轮扫描对照); `secret-scan.test.sh` 的 Windows 全量 (约 60–70 分钟) 这次没有重跑, 沿用提交 `f209ae7` 说明里记的结果 (127 / 132, 5 条失败与本机未改动代码上报出的是同样 5 条)。
+- **已知、未处理** (改动前就有, 与本版本无关): `secret-scan.sh` 的 PEM 预检正则要求 `PRIVATE KEY` 前至少一个字符, 裸的 `-----BEGIN PRIVATE KEY-----` (PKCS#8) 检不出; 并行查提交日期时, 单个 `git log -1` 超过 5 秒 deadline 的那条 legacy 日期会是空串 (机制靠注入成立, 现实幅度没量过)。
+
 ## [1.80.0] - 2026-12-16 — 评审与审计量规加防御平衡判据与「提问」小节 (`10CG/Aria#274`; MINOR: 评审与审计报告新增三类 finding 与一个报告小节)
 
 ### Changed — 评审侧与审计侧的量规双向化
