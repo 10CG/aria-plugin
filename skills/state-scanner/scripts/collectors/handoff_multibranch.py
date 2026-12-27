@@ -375,6 +375,17 @@ def _list_handoff_files(
 _PREFETCHED: dict[str, str] = {}
 
 
+def _breaks_the_request(rel: str) -> bool:
+    """True for a path the batch request cannot carry: it holds a line break.
+
+    The request is ONE LINE per file, so such a name would go in as two requests
+    and git would answer twice — and the answers are matched to the files in
+    request order, so every file after it would be handed another file's content.
+    ``_run`` decodes a CR in a name as a line break, hence all three characters.
+    """
+    return any(c in rel for c in "\r\n\0")
+
+
 def _prefetch_file_contents(
     project_root: Path, branch: str, rel_paths: list[str]
 ) -> dict[str, str]:
@@ -383,7 +394,8 @@ def _prefetch_file_contents(
     Returns ``{rel_path: content}`` holding ONLY the files it read completely and
     verbatim. Everything else is simply absent — the batch process failing or
     hitting its deadline, an object git answers ``missing`` for, an entry that is
-    not a blob, output that does not parse — and the caller then reads that file
+    not a blob, output that does not parse, a name that holds a line break — and
+    the caller then reads that file
     through ``_read_file_content``, i.e. with its own ``git show`` as before. So
     the batch can only save processes, never change a result: a content it
     delivers is the bytes ``git show <ref>:<path>`` prints, decoded the way
@@ -391,7 +403,11 @@ def _prefetch_file_contents(
 
     Requests go in on stdin and the answers come back in request order, each one
     ``<object> SP <type> SP <size> LF`` + ``<size>`` bytes of content + ``LF``, or
-    ``<object> SP missing LF``.
+    ``<object> SP missing LF``. One request, one answer: that is what makes the
+    order of the answers the order of the files. A name that holds a line break
+    would be two requests (``_breaks_the_request``), so it is not asked for at
+    all — absent here, it is read on its own, and ``git show`` fails on it exactly
+    as it did before the batch existed.
 
     Why: one process per branch instead of one per file. Starting a process
     costs tens of milliseconds on Windows, and a repository whose handoff
@@ -399,10 +415,11 @@ def _prefetch_file_contents(
     2026-12-27 on Windows 10, git 2.51: 1928 files on 11 branches took 61 of 107
     seconds as one ``git show`` per file, about 2 seconds as 11 batches).
     """
-    if not rel_paths:
+    asked = [rel for rel in rel_paths if not _breaks_the_request(rel)]
+    if not asked:
         return {}
     prefix = f"{_REMOTE}/{branch}:{_HANDOFF_TREE_PATH}/"
-    request = "".join(f"{prefix}{rel}\n" for rel in rel_paths).encode(
+    request = "".join(f"{prefix}{rel}\n" for rel in asked).encode(
         "utf-8", "surrogateescape"
     )
     rc, out = _run_bytes(
@@ -415,7 +432,7 @@ def _prefetch_file_contents(
         log.debug(
             "handoff_multibranch: batch read of %d file(s) on '%s' failed (rc=%d); "
             "reading them one by one",
-            len(rel_paths),
+            len(asked),
             branch,
             rc,
         )
@@ -423,7 +440,7 @@ def _prefetch_file_contents(
 
     contents: dict[str, str] = {}
     pos = 0
-    for rel in rel_paths:
+    for rel in asked:
         nl = out.find(b"\n", pos)
         if nl < 0:
             break   # the output ends early: nothing from here on is trusted

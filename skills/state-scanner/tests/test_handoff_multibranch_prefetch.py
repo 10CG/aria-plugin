@@ -204,6 +204,78 @@ class TestBatchAnswerParsing(unittest.TestCase):
                          {"one": "line\nfake blob 5\nhello\n", "two": "abc"})
 
 
+class TestANameWithALineBreakStaysOutOfTheBatch(unittest.TestCase):
+    """The request is ONE LINE per file. A name holding a line break would go in as two
+    requests and git would answer twice; the answers are matched to the files in request
+    order, so every file after it would be handed another file's content. Such a name is not
+    asked for: absent from the batch result, it is read on its own, as before the batch
+    existed. (`_run` decodes a CR in a name as a line break, hence both spellings here.)
+    RED on the first batch implementation: `c.md` came back carrying `b.md`'s frontmatter
+    while the error list stayed the same as without the batch."""
+
+    def test_such_a_name_is_left_out_of_the_request_and_of_the_result(self):
+        seen = {}
+
+        def fake(cmd, cwd=None, timeout=5, *, input_bytes=None):
+            seen["input"] = input_bytes
+            return (0, b"o1 blob 5\nhello\n")
+
+        with mock.patch.object(hmb, "_run_bytes", side_effect=fake):
+            got = hmb._prefetch_file_contents(
+                Path("/repo"), "b", ["a\nb.md", "c.md", "d\re.md", "f.md"]
+            )
+        # One line per ASKED file — the two line-broken names are not in it.
+        self.assertEqual(seen["input"], b"origin/b:docs/handoff/c.md\n"
+                                         b"origin/b:docs/handoff/f.md\n")
+        # The one answer belongs to the first ASKED name, not to the first name given.
+        self.assertEqual(got, {"c.md": "hello"})
+
+    def test_nothing_is_asked_when_every_name_breaks_the_request(self):
+        with mock.patch.object(hmb, "_run_bytes") as rb:
+            got = hmb._prefetch_file_contents(Path("/x"), "b", ["a\nb.md", "c\rd.md"])
+        self.assertEqual(got, {})
+        self.assertEqual(rb.call_count, 0)
+
+    @staticmethod
+    def _repo_with_a_cr_in_a_name(tmp: str) -> Path:
+        """`a<CR>b.md`, `b.md`, `c.md` on origin/<branch>, three different frontmatters.
+        Built with git's plumbing (`mktree`): a tree can hold the first name, a working
+        tree on Windows cannot."""
+
+        def git_bytes(*args: str, data: bytes = b"") -> str:
+            return subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True,
+                                  input=data, env=_GIT_ENV).stdout.decode().strip()
+
+        _git(tmp, "init", "-q")
+        branch = _git_out(tmp, "symbolic-ref", "--short", "HEAD")   # the not-yet-born branch
+        shas = [git_bytes("hash-object", "-w", "--stdin", data=_frontmatter(t))
+                for t in ("track-a", "track-b", "track-c")]
+        entries = b"".join(
+            b"100644 blob %s\t%s\n" % (sha.encode(), name)
+            for sha, name in zip(shas, (b"a\rb.md", b"b.md", b"c.md"))
+        )
+        hand = git_bytes("mktree", data=entries)
+        docs = git_bytes("mktree", data=b"040000 tree %s\thandoff\n" % hand.encode())
+        top = git_bytes("mktree", data=b"040000 tree %s\tdocs\n" % docs.encode())
+        commit = git_bytes("commit-tree", top, "-m", "handoffs")
+        _git(tmp, "update-ref", f"refs/remotes/origin/{branch}", commit)
+        return Path(tmp)
+
+    def test_a_cr_in_a_name_changes_no_row(self):
+        with TemporaryDirectory() as tmp:
+            root = self._repo_with_a_cr_in_a_name(tmp)
+            batched = hmb.collect_handoff_multibranch(root)
+            with mock.patch.object(hmb, "_run_bytes", return_value=(128, b"")):
+                alone = hmb.collect_handoff_multibranch(root)
+            rows = {t["filename"]: t["track_id"] for t in batched.data["tracks"]}
+            self.assertEqual(rows, {"b.md": "track-b", "c.md": "track-c"},
+                             "every file must carry its own frontmatter")
+            self.assertEqual(batched.data, alone.data)
+            self.assertEqual(batched.errors, alone.errors)
+            self.assertEqual(len(batched.errors), 1,
+                             "the CR-named file is still unreadable, as without the batch")
+
+
 class TestCollectorReadsInBatch(unittest.TestCase):
     """Property 2's second half and property 3 — how the collector uses the batch."""
 
