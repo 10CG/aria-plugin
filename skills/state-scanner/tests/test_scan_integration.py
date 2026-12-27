@@ -349,6 +349,214 @@ class TestSnapshotSelfConsistencyAC5(unittest.TestCase):
         errs = self._check(self.HEALTHY_GIT, {}, self.CLAIMS_PARITY, ancestor_rc=1)
         self.assertEqual(errs, [])
 
+    # ── head-reachable short-circuit ────────────────────────────────────────
+    # One `git merge-base --is-ancestor <remote>/<branch> HEAD` per remote; a remote
+    # proven reachable never reaches the two probes per track. `_run` is faked with a
+    # recorder that tells the head probe apart from the per-track ancestry probe: for
+    # the first cmd[3] is the ref, for the second it is the commit.
+
+    TWO_TRACKS = {
+        "tracks": [
+            {"track_id": "t-1", "filename": "2026-07-19-x.md",
+             "rel_path": "2026-07-19-x.md", "branch": "master"},
+            {"track_id": "t-2", "filename": "2026-07-19-y.md",
+             "rel_path": "archive/2026-07-19-y.md", "branch": "master"},
+        ]
+    }
+
+    def _recording_run(self, *, head_rc, track_ancestor_rc=1, log_rc=0, sha="deadbee0"):
+        calls: list = []
+
+        def fake(cmd, cwd, timeout=5):
+            calls.append(list(cmd))
+            if cmd[:3] == ["git", "log", "-1"]:
+                return (log_rc, f"{sha}\n" if (log_rc == 0 and sha) else "", "")
+            if cmd[:2] == ["git", "merge-base"]:
+                is_head_probe = cmd[3].endswith("/master")
+                return (head_rc if is_head_probe else track_ancestor_rc, "", "")
+            return (1, "", "unmocked")
+
+        return fake, calls
+
+    def test_reachable_head_costs_one_probe_per_remote(self):
+        """RED before the short-circuit: two tracks were probed twice each (four calls)."""
+        from unittest import mock
+
+        import scan
+
+        fake, calls = self._recording_run(head_rc=0)
+        with mock.patch.object(scan, "_run", side_effect=fake):
+            errs = scan._check_snapshot_self_consistency(
+                Path("/x"), self.HEALTHY_GIT, self.TWO_TRACKS, self.CLAIMS_PARITY
+            )
+        self.assertEqual(errs, [])
+        self.assertEqual(
+            calls,
+            [["git", "merge-base", "--is-ancestor", "origin/master", "HEAD"]],
+            "one head probe for the whole remote, no probe per track",
+        )
+
+    def test_head_probe_targets_the_enforced_remote_not_a_hardcoded_origin(self):
+        """The twin of test_detection_uses_enforced_set_not_hardcoded_origin: the
+        shortcut must consult the SAME remote the verdict was computed over, or a repo
+        whose remote is `upstream` is cleared on a probe of a ref nobody uses."""
+        from unittest import mock
+
+        import scan
+
+        sync = {
+            "multi_remote": {
+                "overall_parity": True,
+                "enforced_remotes_resolved": ["upstream"],
+            },
+            "current_branch": {"reason": None},
+        }
+        fake, calls = self._recording_run(head_rc=0)
+        with mock.patch.object(scan, "_run", side_effect=fake):
+            errs = scan._check_snapshot_self_consistency(
+                Path("/x"), self.HEALTHY_GIT, self.TWO_TRACKS, sync
+            )
+        self.assertEqual(errs, [])
+        self.assertEqual(calls, [["git", "merge-base", "--is-ancestor", "upstream/master", "HEAD"]])
+
+    def test_failed_head_probe_keeps_the_per_track_path(self):
+        """git itself failing on the head probe (a <remote>/<branch> that is missing or
+        cannot be read) proves nothing: the two probes per track must still run."""
+        from unittest import mock
+
+        import scan
+
+        fake, calls = self._recording_run(head_rc=128)
+        with mock.patch.object(scan, "_run", side_effect=fake):
+            errs = scan._check_snapshot_self_consistency(
+                Path("/x"), self.HEALTHY_GIT, self.TWO_TRACKS, self.CLAIMS_PARITY
+            )
+        self.assertEqual([e["kind"] for e in errs], ["snapshot_self_contradiction"])
+        self.assertEqual(sorted(t["track_id"] for t in errs[0]["tracks"]), ["t-1", "t-2"])
+        self.assertEqual(calls[0][:4], ["git", "merge-base", "--is-ancestor", "origin/master"])
+        self.assertEqual(len([c for c in calls if c[:3] == ["git", "log", "-1"]]), 2)
+
+    def test_unreachable_head_keeps_the_inconclusive_reporting(self):
+        from unittest import mock
+
+        import scan
+
+        fake, calls = self._recording_run(head_rc=1, log_rc=1)
+        with mock.patch.object(scan, "_run", side_effect=fake):
+            errs = scan._check_snapshot_self_consistency(
+                Path("/x"), self.HEALTHY_GIT, self.TWO_TRACKS, self.CLAIMS_PARITY
+            )
+        self.assertEqual([e["kind"] for e in errs], ["snapshot_consistency_inconclusive"])
+        self.assertEqual(len(errs[0]["tracks"]), 2)
+
+    def test_remotes_are_judged_one_by_one(self):
+        """origin's head is reachable, upstream's is not: only upstream's tracks take
+        the per-track path."""
+        from unittest import mock
+
+        import scan
+
+        calls: list = []
+
+        def fake(cmd, cwd, timeout=5):
+            calls.append(list(cmd))
+            if cmd[:3] == ["git", "log", "-1"]:
+                return (0, "deadbee0\n", "")
+            if cmd[:2] == ["git", "merge-base"]:
+                return (0 if cmd[3] == "origin/master" else 1, "", "")
+            return (1, "", "unmocked")
+
+        sync = {
+            "multi_remote": {
+                "overall_parity": True,
+                "enforced_remotes_resolved": ["origin", "upstream"],
+            },
+            "current_branch": {"reason": None},
+        }
+        with mock.patch.object(scan, "_run", side_effect=fake):
+            errs = scan._check_snapshot_self_consistency(
+                Path("/x"), self.HEALTHY_GIT, self.TWO_TRACKS, sync
+            )
+        self.assertEqual([e["kind"] for e in errs], ["snapshot_self_contradiction"])
+        self.assertEqual(sorted(t["remote"] for t in errs[0]["tracks"]),
+                         ["upstream", "upstream"])
+        probed = [c[4] for c in calls if c[:3] == ["git", "log", "-1"]]
+        self.assertEqual(sorted(probed), ["upstream/master", "upstream/master"],
+                         "origin's tracks must not be probed file by file")
+
+
+class TestHeadReachableEndToEnd(unittest.TestCase):
+    """The short-circuit against real git: a remote branch HEAD contains is cleared with
+    one subprocess; a remote one commit ahead of HEAD is reported per track as before."""
+
+    CLAIMS_PARITY = {
+        "multi_remote": {"overall_parity": True, "enforced_remotes_resolved": ["origin"]},
+        "current_branch": {"reason": None},
+    }
+    GIT = {"current_branch": "master", "detached_head": False}
+    TRACKS = {
+        "tracks": [
+            {"track_id": "t-1", "filename": "2026-07-19-x.md",
+             "rel_path": "2026-07-19-x.md", "branch": "master"},
+            {"track_id": "t-2", "filename": "2026-07-19-y.md",
+             "rel_path": "2026-07-19-y.md", "branch": "master"},
+        ]
+    }
+
+    def _repo(self, repo: Path) -> None:
+        from _helpers import run_git
+
+        (repo / "docs" / "handoff").mkdir(parents=True)
+        for name in ("2026-07-19-x.md", "2026-07-19-y.md"):
+            (repo / "docs" / "handoff" / name).write_text("# handoff\n", encoding="utf-8")
+        run_git(repo, "add", "-A")
+        run_git(repo, "commit", "-q", "-m", "handoffs")
+        run_git(repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+
+    def test_remote_head_contained_in_head_is_cleared_with_one_call(self):
+        from unittest import mock
+
+        import scan
+
+        with tmp_repo() as repo:
+            self._repo(repo)
+            real_run = scan._run
+            cmds: list = []
+
+            def spy(cmd, cwd, timeout=5):
+                cmds.append(list(cmd))
+                return real_run(cmd, cwd, timeout=timeout)
+
+            with mock.patch.object(scan, "_run", spy):
+                errs = scan._check_snapshot_self_consistency(
+                    repo, self.GIT, self.TRACKS, self.CLAIMS_PARITY
+                )
+            self.assertEqual(errs, [])
+            self.assertEqual(len(cmds), 1, f"one head probe for the whole remote, got {cmds!r}")
+
+    def test_remote_one_commit_ahead_is_reported_per_track(self):
+        from _helpers import run_git
+
+        import scan
+
+        with tmp_repo() as repo:
+            self._repo(repo)
+            # The remote changes ONE handoff and moves ahead of HEAD.
+            (repo / "docs" / "handoff" / "2026-07-19-x.md").write_text(
+                "# changed on the remote\n", encoding="utf-8"
+            )
+            run_git(repo, "add", "-A")
+            run_git(repo, "commit", "-q", "-m", "remote moves on")
+            run_git(repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+            run_git(repo, "reset", "-q", "--hard", "HEAD~1")
+
+            errs = scan._check_snapshot_self_consistency(
+                repo, self.GIT, self.TRACKS, self.CLAIMS_PARITY
+            )
+            self.assertEqual([e["kind"] for e in errs], ["snapshot_self_contradiction"])
+            self.assertEqual([t["track_id"] for t in errs[0]["tracks"]], ["t-1"],
+                             "only the file whose commit HEAD lacks is an offender")
+
 
 if __name__ == "__main__":
     unittest.main()

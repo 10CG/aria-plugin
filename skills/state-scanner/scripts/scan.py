@@ -162,6 +162,14 @@ def _same_branch_head_unreachable_tracks(
     lying about. Swallowing it would make the one detector guarding the originating
     accident go quiet exactly in the accident's neighborhood, while the snapshot still
     ships green. That is fail-OPEN in a codebase whose invariant is 宁可报红, 不可假绿.
+
+    Head-reachable short-circuit: for a remote whose <remote>/<branch> git proves
+    to be an ancestor of HEAD (one `git merge-base --is-ancestor` per remote), no
+    commit of that branch can be unreachable, so the two probes per track are
+    skipped. `offenders` cannot differ: each skipped probe pair would have answered
+    "ancestor". `inconclusive` changes in one direction only — a per-track `git log -1`
+    that fails on a ref just proven readable is no longer reported, because the
+    contradiction it would make un-evaluable is already known not to hold.
     """
     branch = git_data.get("current_branch")
     if not branch or git_data.get("detached_head"):
@@ -174,6 +182,29 @@ def _same_branch_head_unreachable_tracks(
 
     offenders: list[dict[str, str]] = []
     inconclusive: list[dict[str, str]] = []
+
+    # <remote> -> True ONLY when git proved <remote>/<branch> to be an ancestor of
+    # HEAD. Probed once per remote (lazily, on that remote's first track) and
+    # remembered: one probe replaces the two per-track subprocesses below for
+    # every track of a remote HEAD already contains.
+    head_reachable: dict[str, bool] = {}
+
+    def _remote_head_reachable(remote: str) -> bool:
+        if remote not in head_reachable:
+            rc_head, _, _ = _run(
+                [
+                    "git",
+                    "merge-base",
+                    "--is-ancestor",
+                    f"{remote}/{branch}",
+                    "HEAD",
+                ],
+                project_root,
+                timeout=timeout,
+            )
+            head_reachable[remote] = rc_head == 0
+        return head_reachable[remote]
+
     for t in tracks:
         if not isinstance(t, dict) or t.get("branch") != branch:
             continue
@@ -190,6 +221,14 @@ def _same_branch_head_unreachable_tracks(
         if not rel_path:
             continue
         for remote in enforced_remotes:
+            if _remote_head_reachable(remote):
+                # git proved that every commit of <remote>/<branch> — the one that
+                # introduced this file included — is reachable from HEAD, so this
+                # track cannot be an offender. Only rc == 0 counts as proof: "not an
+                # ancestor", a <remote>/<branch> that is missing or cannot be read,
+                # or any other git failure leaves the per-track path below exactly
+                # as it was, its `inconclusive` reporting included.
+                continue
             cmd = [
                 "git", "log", "-1", "--format=%H",
                 f"{remote}/{branch}", "--", f"docs/handoff/{rel_path}",
