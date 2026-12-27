@@ -115,6 +115,11 @@
 # Budget: skip scan if input > 1 MB. Large outputs (build logs, dump files)
 # rarely contain secret credentials worth scanning at runtime cost.
 #
+# No-match fast path: almost every tool output holds no secret at all. One
+# `grep -qE` over every pattern decides that case up front; the per-pattern
+# loop (three processes per pattern, 111 per scan, about 5 s on Windows) runs
+# only when some line can match. See the block right before the loop.
+#
 # === History ===
 #   v1.24.0: initial PostToolUse detector (detect + warn only).
 #   secret-net-l3-and-bypass-paths (10CG/aria-plugin#154, #203): a Read result,
@@ -122,6 +127,8 @@
 #         (PostToolUseFailure) are scanned; the key-shape tags above, the
 #         placeholder whitelist, fp= value fingerprints in the log and
 #         tags + source in the alert text were added.
+#   no-match fast path: one `grep -qE` over every pattern lets a clean output
+#         leave before the per-pattern loop; a match or a failing grep runs it.
 
 set -uo pipefail
 
@@ -460,6 +467,29 @@ fi   # R2 audit C-1 fix: use control char as sed delimiter so it
      # (openai/anthropic/stripe pk/stripe rk/env-line/json-secret-field),
      # causing silent sed failure — which would corrupt the internal match
      # count (spans not consumed → re-counted or missed).
+
+# ── No-match fast path ────────────────────────────────────────────────────
+# One `grep -qE` with every pattern as its own `-e` decides whether ANY pattern can
+# match. `grep -E` with N `-e` patterns is the alternation of the N regexes: a line
+# matches it iff at least one single pattern matches that line. "No line matches"
+# therefore proves every count of the loop below would be 0 — the run that ends at
+# `exit 0` right after it — so leaving here changes nothing the hook ever reports.
+# rc 0 (some line matches) runs the loop unchanged. Any other rc — 2: grep itself
+# failed, a pattern this grep cannot compile, an unreadable file — proves nothing
+# and runs the loop too, where a failing pattern is skipped on its own exactly as
+# before: one bad pattern must not switch the other 36 off.
+# Before this probe the loop cost three processes per pattern (grep + wc + tr), 111
+# per scan, about 5 s on Windows where each process costs tens of milliseconds —
+# spent on almost every tool output only to find nothing.
+if (( matches_total == 0 )); then
+  probe_args=()
+  for entry in "${PATTERNS[@]}"; do probe_args+=(-e "${entry#*|}"); done
+  grep -qE "${probe_args[@]}" -- "$tmpfile" 2>/dev/null
+  probe_rc=$?
+  if (( probe_rc == 1 )); then
+    exit 0   # Nothing can be detected, pass through silently
+  fi
+fi
 
 for entry in "${PATTERNS[@]}"; do
   tag="${entry%%|*}"

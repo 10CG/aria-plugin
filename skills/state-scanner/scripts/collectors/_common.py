@@ -440,6 +440,65 @@ def _run(cmd: list[str], cwd: Path, timeout: int = 5) -> tuple[int, str, str]:
         return 125, "", f"decode error: {e}"
 
 
+def _decode_like_run(data: bytes) -> str:
+    """Decode raw bytes exactly the way ``_run`` hands back stdout: UTF-8 with
+    invalid sequences replaced, then the newline translation ``text=True`` does
+    (CRLF and a lone CR both become LF). For callers of ``_run_bytes`` that pass
+    their result on as text — one decoding rule, so the two paths cannot drift.
+    Locked against the real ``_run`` by test_common.py.
+    """
+    return (
+        data.decode("utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
+
+
+def _run_bytes(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int = 5,
+    *,
+    input_bytes: bytes | None = None,
+) -> tuple[int, bytes]:
+    """Byte-mode sibling of ``_run``: returns (rc, stdout-as-bytes). Never raises.
+
+    For output that cannot pass through ``_run``: ``git cat-file --batch`` frames
+    every object with its size in BYTES, and a byte count no longer means
+    anything once ``_run`` has turned invalid UTF-8 into U+FFFD
+    (handoff_multibranch._prefetch_file_contents).
+
+    stderr is discarded rather than returned: nothing here may be derived from
+    it, so nothing of it can reach a message (Rule #7). A failed call is just
+    "no output", and the caller falls back to the ``_run`` path it always used.
+
+    Same non-interactive contract (stdin never a terminal, no prompts), same
+    environment and same error codes as ``_run``: 124 on the deadline, 127 when
+    the command does not exist. stdin is a pipe only when ``input_bytes`` is
+    given; otherwise DEVNULL, as in ``_run``.
+    """
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+        "timeout": timeout,
+        "check": False,
+        "env": _noninteractive_git_env(timeout),
+    }
+    if input_bytes is not None:
+        # `input=` opens a pipe of its own; subprocess.run rejects both together.
+        del kwargs["stdin"]
+        kwargs["input"] = input_bytes
+    try:
+        p = subprocess.run(cmd, **kwargs)
+        return p.returncode, (p.stdout or b"")
+    except subprocess.TimeoutExpired:
+        return 124, b""
+    except FileNotFoundError:
+        return 127, b""
+
+
 # ---------------------------------------------------------------------------
 # Rule #7 typed error classification channel (stderr choke point)
 # ---------------------------------------------------------------------------

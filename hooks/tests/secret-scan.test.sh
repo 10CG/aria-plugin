@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regression test for secret-scan.sh PostToolUse hook (warn-only detector).
 #
-# Coverage: 129 cases (every expect_detect / expect_pass / explicit check below; the count is an assertion: the last case
+# Coverage: 132 cases (every expect_detect / expect_pass / explicit check below; the count is an assertion: the last case
 # compares it with this run's total, so keep it in sync when a case is added or removed).
 #
 # Run: bash aria/hooks/tests/secret-scan.test.sh  (from aria-plugin repo root)
@@ -244,6 +244,61 @@ else
   fail=$((fail + 1))
   failures+=("FAIL [malformed JSON]: want exit 0, got $exit_code")
 fi
+
+# ── No-match fast path ────────────────────────────────────────────────────
+# A `grep` shim first on PATH records every call the hook makes, then runs the real
+# grep. Case 1 is the performance property itself: on clean output the per-pattern
+# stage costs ONE grep (the combined probe) — it was one per pattern (37) before.
+# Cases 2 and 3 bound the probe: it may only ever DECIDE to skip the loop when it
+# positively found nothing — a failing probe must not silence a detection, and a
+# probe that merely claims a match must not by itself produce an alert.
+_grep_real="$(command -v grep)"
+_grep_shim_dir="$(mktemp -d)"
+_grep_log="$(mktemp)"
+export SECRET_SCAN_TEST_GREP_LOG="$_grep_log" SECRET_SCAN_TEST_REAL_GREP="$_grep_real"
+_grep_write_shim() {   # $1 = lines the shim runs before the real grep ("" for none)
+  {
+    echo '#!/usr/bin/env bash'
+    printf '%s\n' "$1"
+    cat <<'SHIM'
+printf '%s\n' "$*" >> "$SECRET_SCAN_TEST_GREP_LOG"
+exec "$SECRET_SCAN_TEST_REAL_GREP" "$@"
+SHIM
+  } > "$_grep_shim_dir/grep"
+  chmod +x "$_grep_shim_dir/grep"
+}
+
+_grep_write_shim ""
+: > "$_grep_log"
+build_post "Bash" "$(printf 'README.md\npackage.json\nbuild ok\n')" | PATH="$_grep_shim_dir:$PATH" "$HOOK" >/dev/null 2>&1
+_grep_calls="$(wc -l < "$_grep_log" | tr -d ' ')"
+_grep_expected=1
+command -v perl >/dev/null 2>&1 || _grep_expected=2   # without perl the PEM fallback adds one grep of its own
+if [[ "$_grep_calls" == "$_grep_expected" ]]; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  failures+=("FAIL [fast path: one grep on clean output]: want $_grep_expected grep call(s) from the hook, got $_grep_calls")
+fi
+
+_grep_write_shim 'for _a in "$@"; do [[ "$_a" == "-e" ]] && exit 2; done'   # the combined probe fails; the per-pattern calls go through
+_fp_fail_sys="$(build_post "Bash" "Bearer eyJ""hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" | PATH="$_grep_shim_dir:$PATH" "$HOOK" 2>/dev/null | jq -r '.systemMessage // empty')"
+if printf '%s' "$_fp_fail_sys" | grep -q "jwt="; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  failures+=("FAIL [fast path: a failed probe must not silence detection]: systemMessage: $(printf '%s' "$_fp_fail_sys" | head -c 200)")
+fi
+
+_grep_write_shim 'for _a in "$@"; do [[ "$_a" == "-e" ]] && exit 0; done'   # the probe claims a match that is not there
+_fp_fp_out="$(build_post "Bash" "$(printf 'README.md\nbuild ok\n')" | PATH="$_grep_shim_dir:$PATH" "$HOOK" 2>/dev/null; echo "exit=$?")"
+if [[ "$_fp_fp_out" == "exit=0" ]]; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  failures+=("FAIL [fast path: the probe alone must not alert]: stdout: $(printf '%s' "$_fp_fp_out" | tr '\n' ' ' | head -c 200)")
+fi
+rm -rf "$_grep_shim_dir" "$_grep_log"
 
 # ──────────────────────────────────────────────────────────────────────────
 # #132 follow-up (shell-jq-crlf-hardening TASK-003): CRLF regression.

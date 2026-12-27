@@ -4,8 +4,10 @@ Scans every ``origin/*`` branch for ``docs/handoff/*.md`` files, calls
 ``parse_handoff_frontmatter`` from the sibling ``handoff`` collector, and
 reconstructs the multi-track dashboard track list consumed by TASK-005.
 
-This collector is **read-only**: it uses ``git show`` / ``git ls-tree`` /
-``git log`` to inspect remote refs without touching the working tree or index.
+This collector is **read-only**: it uses ``git ls-tree`` /
+``git cat-file --batch`` (one process per branch, ``_prefetch_file_contents``) /
+``git show`` (only for a file the batch did not deliver) / ``git log`` to
+inspect remote refs without touching the working tree or index.
 It MUST run AFTER ``collect_remote_refresh`` (Phase 0.5, F3′) so that all remote
 refs are present locally. (Pre-F6′ this was ``collect_coordination_fetch``; that
 collector's network I/O was retired into ``remote_refresh.py`` and
@@ -50,7 +52,19 @@ Each entry in ``tracks`` is:
 
 Design notes:
 
-- ``git ls-tree`` + ``git show`` operate on remote ref objects — no checkout.
+- ``git ls-tree`` + ``git cat-file --batch`` (+ ``git show`` for a file the batch
+  did not deliver) operate on remote ref objects — no checkout.
+- File contents are read per branch in ONE ``git cat-file --batch``, not with one
+  ``git show`` per file: starting a process costs tens of milliseconds on
+  Windows, and a repository whose handoff history lives on many branches spent
+  most of its scan there (measured 2026-12-27 on Windows 10, git 2.51: 1928 files
+  on 11 branches took 61 of 107 seconds one file per process, about 2 seconds as
+  11 batches). A file the
+  batch does not deliver verbatim is read with its own ``git show`` exactly as
+  before, so the batch can only save processes — see ``_prefetch_file_contents``.
+- A legacy row's date stays ONE ``git log -1`` per file: ``git log -- <path>`` walks a
+  history simplified for that path, which no directory-wide query reproduces. The
+  queries of one branch merely run in parallel (``_prefetch_file_commit_dates``).
 - ``latest.md`` is excluded per ``feedback_collector_exclude_navigation_pointer``
   memory entry (it is a navigation pointer, not a real handoff document).
 - Same ``track_id`` appearing on multiple branches is intentionally preserved
@@ -114,6 +128,7 @@ groups.
 
 from __future__ import annotations
 
+import concurrent.futures
 from datetime import datetime, timezone
 from typing import Callable, Optional
 from pathlib import Path, PurePosixPath
@@ -126,7 +141,9 @@ from pathlib import Path, PurePosixPath
 
 from ._common import (
     CollectorResult,
+    _decode_like_run,
     _run,
+    _run_bytes,
     classify_git_error,
     log,
     resolve_max_branches_scanned,
@@ -193,6 +210,16 @@ _GIT_SHOW_TIMEOUT: int = 5
 
 # Timeout for listing branch refs and ls-tree.
 _GIT_LIST_TIMEOUT: int = 5
+
+# Timeout for ONE `git cat-file --batch` that reads every handoff file of a
+# branch (_prefetch_file_contents). Longer than the per-file deadline on purpose:
+# a batch that gives up only sends the branch back to one `git show` per file,
+# each with its own _GIT_SHOW_TIMEOUT.
+_GIT_BATCH_TIMEOUT: int = 15
+
+# Threads that look up the commit dates of one branch's legacy files in parallel
+# (_prefetch_file_commit_dates). Capped by the number of files.
+_COMMIT_DATE_WORKERS: int = 8
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -341,14 +368,118 @@ def _list_handoff_files(
     return rel_paths, None
 
 
+# Files of the branch being scanned that its batch read already delivered: rel_path -> content.
+# Filled by `_prefetch_file_contents` for ONE branch and cleared again when that branch is done
+# (`collect_handoff_multibranch`). Module-level on purpose: `_read_file_content` keeps its
+# three-parameter signature, which is what lets a test replace it to make a single file unreadable.
+_PREFETCHED: dict[str, str] = {}
+
+
+def _breaks_the_request(rel: str) -> bool:
+    """True for a path the batch request cannot carry: it holds a line break.
+
+    The request is ONE LINE per file, so such a name would go in as two requests
+    and git would answer twice — and the answers are matched to the files in
+    request order, so every file after it would be handed another file's content.
+    ``_run`` decodes a CR in a name as a line break, hence all three characters.
+    """
+    return any(c in rel for c in "\r\n\0")
+
+
+def _prefetch_file_contents(
+    project_root: Path, branch: str, rel_paths: list[str]
+) -> dict[str, str]:
+    """Read the handoff files of ONE branch through a single ``git cat-file --batch``.
+
+    Returns ``{rel_path: content}`` holding ONLY the files it read completely and
+    verbatim. Everything else is simply absent — the batch process failing or
+    hitting its deadline, an object git answers ``missing`` for, an entry that is
+    not a blob, output that does not parse, a name that holds a line break — and
+    the caller then reads that file
+    through ``_read_file_content``, i.e. with its own ``git show`` as before. So
+    the batch can only save processes, never change a result: a content it
+    delivers is the bytes ``git show <ref>:<path>`` prints, decoded the way
+    ``_run`` decodes them (``_decode_like_run``).
+
+    Requests go in on stdin and the answers come back in request order, each one
+    ``<object> SP <type> SP <size> LF`` + ``<size>`` bytes of content + ``LF``, or
+    ``<object> SP missing LF``. One request, one answer: that is what makes the
+    order of the answers the order of the files. A name that holds a line break
+    would be two requests (``_breaks_the_request``), so it is not asked for at
+    all — absent here, it is read on its own, and ``git show`` fails on it exactly
+    as it did before the batch existed.
+
+    Why: one process per branch instead of one per file. Starting a process
+    costs tens of milliseconds on Windows, and a repository whose handoff
+    history lives on many branches spent most of its scan here (measured
+    2026-12-27 on Windows 10, git 2.51: 1928 files on 11 branches took 61 of 107
+    seconds as one ``git show`` per file, about 2 seconds as 11 batches).
+    """
+    asked = [rel for rel in rel_paths if not _breaks_the_request(rel)]
+    if not asked:
+        return {}
+    prefix = f"{_REMOTE}/{branch}:{_HANDOFF_TREE_PATH}/"
+    request = "".join(f"{prefix}{rel}\n" for rel in asked).encode(
+        "utf-8", "surrogateescape"
+    )
+    rc, out = _run_bytes(
+        ["git", "cat-file", "--batch"],
+        cwd=project_root,
+        timeout=_GIT_BATCH_TIMEOUT,
+        input_bytes=request,
+    )
+    if rc != 0:
+        log.debug(
+            "handoff_multibranch: batch read of %d file(s) on '%s' failed (rc=%d); "
+            "reading them one by one",
+            len(asked),
+            branch,
+            rc,
+        )
+        return {}
+
+    contents: dict[str, str] = {}
+    pos = 0
+    for rel in asked:
+        nl = out.find(b"\n", pos)
+        if nl < 0:
+            break   # the output ends early: nothing from here on is trusted
+        header = out[pos:nl].split(b" ")
+        pos = nl + 1
+        if header[-1] == b"missing":
+            continue
+        if len(header) < 3:
+            break
+        try:
+            size = int(header[-1])
+        except ValueError:
+            break
+        if size < 0:
+            break
+        end = pos + size
+        if end >= len(out) or out[end:end + 1] != b"\n":
+            break   # truncated or misframed: nothing from here on is trusted
+        if b"blob" in header[1:-1]:
+            contents[rel] = _decode_like_run(out[pos:end])
+        pos = end + 1
+    return contents
+
+
 def _read_file_content(
     project_root: Path, branch: str, filename: str
 ) -> tuple[str | None, str | None]:
     """Return (content, error_msg|None) for a handoff file on a remote branch.
 
-    Uses ``git show origin/<branch>:docs/handoff/<rel_path>`` to read the file
-    object without checking out the branch.
+    The content comes from the branch's batch read when that delivered it
+    (`_prefetch_file_contents`). Any other file is read here with
+    ``git show origin/<branch>:docs/handoff/<rel_path>`` — the file object
+    without checking out the branch — which is how every file was always read:
+    a file the batch did not deliver yields exactly what it did before the batch
+    existed.
     """
+    cached = _PREFETCHED.get(filename)
+    if cached is not None:
+        return cached, None
     ref = f"{_REMOTE}/{branch}:{_HANDOFF_TREE_PATH}/{filename}"
     cmd = ["git", "show", ref]
     rc, stdout, stderr = _run(cmd, cwd=project_root, timeout=_GIT_SHOW_TIMEOUT)
@@ -358,12 +489,18 @@ def _read_file_content(
     return stdout, None
 
 
-def _get_file_commit_date(
+# Dates already looked up for the legacy files of the branch being scanned: rel_path -> date.
+# Same lifecycle as _PREFETCHED (filled per branch, cleared when the branch is done);
+# module-level for the same reason — `_get_file_commit_date` keeps its signature.
+_COMMIT_DATES: dict[str, str] = {}
+
+
+def _query_file_commit_date(
     project_root: Path, branch: str, filename: str
 ) -> str:
     """Return the ISO 8601 author date of the most recent commit touching a file.
 
-    Uses ``git log -1 --format=%aI origin/<branch> -- docs/handoff/<rel_path>``.
+    ``git log -1 --format=%aI origin/<branch> -- docs/handoff/<rel_path>``.
     %aI = strict ISO 8601 format of author date (UTC-aware).
 
     Falls back to empty string if git log fails or returns nothing.
@@ -375,6 +512,58 @@ def _get_file_commit_date(
     if rc != 0:
         return ""
     return stdout.strip()
+
+
+def _get_file_commit_date(
+    project_root: Path, branch: str, filename: str
+) -> str:
+    """Return the ISO 8601 author date of the most recent commit touching a file.
+
+    Usually the date is already there: it was looked up together with the other
+    legacy files of the branch (`_prefetch_file_commit_dates`). Any file that is
+    not in that table is queried here, with the one ``git log -1`` that was always
+    run for it (`_query_file_commit_date`).
+    """
+    cached = _COMMIT_DATES.get(filename)
+    if cached is not None:
+        return cached
+    return _query_file_commit_date(project_root, branch, filename)
+
+
+def _prefetch_file_commit_dates(
+    project_root: Path, branch: str, legacy_paths: list[str]
+) -> None:
+    """Fill ``_COMMIT_DATES`` with the dates of a branch's legacy files, in parallel.
+
+    Each date is the query that was always run for that file
+    (``_query_file_commit_date``: ``git log -1 ... -- <path>``), so every value is
+    the one the one-by-one path returns. Only the waiting changes: N files used to
+    cost N process starts one after another; now up to ``_COMMIT_DATE_WORKERS`` run
+    at a time (measured 2026-12-27 on Windows 10, git 2.51, with other test suites
+    running: 160 files took 13.4 s one by one and 3.5 s with 8 threads,
+    byte-identical output).
+
+    Deliberately NOT one ``git log --name-only`` for the directory: ``git log --
+    <path>`` walks a history simplified FOR THAT PATH. At a merge that kept this
+    file from one parent while changing a neighbour from the other, the per-file
+    walk follows one parent and a directory-wide walk follows both — and can name
+    a different commit as "the last one that touched the file"
+    (test_handoff_multibranch_prefetch.py builds exactly that history).
+    """
+    todo = [rel for rel in legacy_paths if rel not in _COMMIT_DATES]
+    workers = min(_COMMIT_DATE_WORKERS, len(todo))
+    if workers <= 1:
+        for rel in todo:
+            _COMMIT_DATES[rel] = _query_file_commit_date(project_root, branch, rel)
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        dates = list(
+            pool.map(
+                lambda rel: _query_file_commit_date(project_root, branch, rel),
+                todo,
+            )
+        )
+    _COMMIT_DATES.update(zip(todo, dates))
 
 
 def _make_legacy_track_id(branch: str, filename: str) -> str:
@@ -718,94 +907,116 @@ def collect_handoff_multibranch(  # noqa: C901 — linear collector, kept in one
 
         branches_scanned += 1
 
-        for rel in rel_paths:
-            # `rel` is the path relative to the tree path and is what every git
-            # object path is composed from; `filename` stays the basename, which
-            # is what the reporting surfaces publish (10CG/Aria#195 keeps these two
-            # deliberately separate).
-            filename = PurePosixPath(rel).name
+        # One `git cat-file --batch` for the whole branch: _read_file_content serves every
+        # file from it and reads one by one only what it did not deliver.
+        _PREFETCHED.clear()
+        _PREFETCHED.update(_prefetch_file_contents(project_root, branch, rel_paths))
+        _COMMIT_DATES.clear()
+        try:
+            # A file the batch delivered WITHOUT usable frontmatter becomes a legacy
+            # row whose date comes from git: look those dates up together, before the
+            # loop asks for them one by one.
+            _prefetch_file_commit_dates(
+                project_root,
+                branch,
+                [
+                    rel
+                    for rel in rel_paths
+                    if rel in _PREFETCHED
+                    and parse_handoff_frontmatter(_PREFETCHED[rel]) is None
+                ],
+            )
+            for rel in rel_paths:
+                # `rel` is the path relative to the tree path and is what every git
+                # object path is composed from; `filename` stays the basename, which
+                # is what the reporting surfaces publish (10CG/Aria#195 keeps these two
+                # deliberately separate).
+                filename = PurePosixPath(rel).name
 
-            # A path whose bytes are not valid UTF-8 reaches us already carrying
-            # replacement characters (the decode upstream substitutes them), so
-            # testing for that character is the judgement that actually holds —
-            # a `rel.encode("utf-8")` round-trip would never raise here and the
-            # guard would be dead code. Skip it explicitly and say so: letting it
-            # through would send a nonexistent path to `git show` and report the
-            # result as an unreadable FILE, which it is not.
-            if chr(0xFFFD) in rel:
-                msg = (
-                    f"undecodable path on branch '{branch}': {rel!r} "
-                    f"(name is not valid UTF-8)"
-                )
-                error_messages.append(msg)
-                r.soft_error("handoff_multibranch_undecodable_path", msg)
-                continue
+                # A path whose bytes are not valid UTF-8 reaches us already carrying
+                # replacement characters (the decode upstream substitutes them), so
+                # testing for that character is the judgement that actually holds —
+                # a `rel.encode("utf-8")` round-trip would never raise here and the
+                # guard would be dead code. Skip it explicitly and say so: letting it
+                # through would send a nonexistent path to `git show` and report the
+                # result as an unreadable FILE, which it is not.
+                if chr(0xFFFD) in rel:
+                    msg = (
+                        f"undecodable path on branch '{branch}': {rel!r} "
+                        f"(name is not valid UTF-8)"
+                    )
+                    error_messages.append(msg)
+                    r.soft_error("handoff_multibranch_undecodable_path", msg)
+                    continue
 
-            # Read file content via git show, composing the path from `rel`
-            content, show_err = _read_file_content(project_root, branch, rel)
+                # Read file content via git show, composing the path from `rel`
+                content, show_err = _read_file_content(project_root, branch, rel)
 
-            if show_err is not None or content is None:
-                # Unreadable: report and count it, and publish NOTHING. 10CG/Aria#195:
-                # this branch used to append a synthetic `legacy` row whose
-                # owner_container was "unknown" — upstream it looked like real
-                # data, downstream every collidable filter dropped it, so a whole
-                # class of handoffs was invisible while the snapshot stayed green.
-                msg = f"[{branch}/{rel}] git show failed: {show_err or 'empty content'}"
-                error_messages.append(msg)
-                r.soft_error("handoff_multibranch_git_show_failed", msg)
-                unreadable_count += 1
-                continue
+                if show_err is not None or content is None:
+                    # Unreadable: report and count it, and publish NOTHING. 10CG/Aria#195:
+                    # this branch used to append a synthetic `legacy` row whose
+                    # owner_container was "unknown" — upstream it looked like real
+                    # data, downstream every collidable filter dropped it, so a whole
+                    # class of handoffs was invisible while the snapshot stayed green.
+                    msg = f"[{branch}/{rel}] git show failed: {show_err or 'empty content'}"
+                    error_messages.append(msg)
+                    r.soft_error("handoff_multibranch_git_show_failed", msg)
+                    unreadable_count += 1
+                    continue
 
-            # Attempt frontmatter parse (stdlib parser since v1.30.2, no external dep)
-            fm = parse_handoff_frontmatter(content)
+                # Attempt frontmatter parse (stdlib parser since v1.30.2, no external dep)
+                fm = parse_handoff_frontmatter(content)
 
-            if fm is not None:
-                # Well-formed frontmatter: emit as a first-class track row.
-                tracks.append(
-                    {
-                        "track_id": fm["track-id"],
-                        "owner_container": fm["owner-container"],
-                        "phase": fm["phase"],
-                        "status": fm["status"],
-                        "updated_at": fm["updated-at"],
-                        "branch": branch,
-                        "filename": filename,
-                        "rel_path": rel,
-                        "legacy": False,
-                    }
-                )
-                log.debug(
-                    "handoff_multibranch: parsed track '%s' on branch '%s'",
-                    fm["track-id"],
-                    branch,
-                )
-            else:
-                # No frontmatter or incomplete schema: legacy fallback per §2.3.4.
-                # updated_at = git log author date (superior to local mtime for
-                # cross-branch files where mtime is not stable). Queried through
-                # `rel`, or a file that never existed at the top level resolves to
-                # no commit at all and the date comes back empty.
-                fallback_date = _get_file_commit_date(project_root, branch, rel)
-                tracks.append(
-                    {
-                        "track_id": _make_legacy_track_id(branch, rel),
-                        "owner_container": "unknown",
-                        "phase": "unknown",
-                        "status": "legacy",
-                        "updated_at": fallback_date,
-                        "branch": branch,
-                        "filename": filename,
-                        "rel_path": rel,
-                        "legacy": True,
-                    }
-                )
-                legacy_count += 1
-                log.debug(
-                    "handoff_multibranch: legacy fallback for '%s' on branch '%s' "
-                    "(no frontmatter or incomplete schema)",
-                    rel,
-                    branch,
-                )
+                if fm is not None:
+                    # Well-formed frontmatter: emit as a first-class track row.
+                    tracks.append(
+                        {
+                            "track_id": fm["track-id"],
+                            "owner_container": fm["owner-container"],
+                            "phase": fm["phase"],
+                            "status": fm["status"],
+                            "updated_at": fm["updated-at"],
+                            "branch": branch,
+                            "filename": filename,
+                            "rel_path": rel,
+                            "legacy": False,
+                        }
+                    )
+                    log.debug(
+                        "handoff_multibranch: parsed track '%s' on branch '%s'",
+                        fm["track-id"],
+                        branch,
+                    )
+                else:
+                    # No frontmatter or incomplete schema: legacy fallback per §2.3.4.
+                    # updated_at = git log author date (superior to local mtime for
+                    # cross-branch files where mtime is not stable). Queried through
+                    # `rel`, or a file that never existed at the top level resolves to
+                    # no commit at all and the date comes back empty.
+                    fallback_date = _get_file_commit_date(project_root, branch, rel)
+                    tracks.append(
+                        {
+                            "track_id": _make_legacy_track_id(branch, rel),
+                            "owner_container": "unknown",
+                            "phase": "unknown",
+                            "status": "legacy",
+                            "updated_at": fallback_date,
+                            "branch": branch,
+                            "filename": filename,
+                            "rel_path": rel,
+                            "legacy": True,
+                        }
+                    )
+                    legacy_count += 1
+                    log.debug(
+                        "handoff_multibranch: legacy fallback for '%s' on branch '%s' "
+                        "(no frontmatter or incomplete schema)",
+                        rel,
+                        branch,
+                    )
+        finally:
+            _PREFETCHED.clear()   # a later call must never be answered from this branch's contents
+            _COMMIT_DATES.clear()   # nor with this branch's dates
 
     # Collision summary (TASK-000, #133) — additive, advisory-only.
     # Built from the lossy track->ClaimRecord approximation via lib.collision;

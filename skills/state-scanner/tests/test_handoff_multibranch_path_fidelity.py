@@ -390,6 +390,10 @@ class TestUnexpectedPrefixGuard(unittest.TestCase):
         baseline — which does not pass ``-z`` — would fail merely because it
         cannot parse a NUL blob, and the red would stop being attributable to
         the missing guard.
+
+        The branch's batch read (`git cat-file --batch`) leaves through `_run_bytes`;
+        the two tests below answer it with a failure, so every file takes the per-file
+        `show` leg — the leg this fake scripts.
         """
         def fake(cmd, cwd=None, timeout=5):
             token = cmd[1] if len(cmd) > 1 else ""
@@ -427,7 +431,8 @@ class TestUnexpectedPrefixGuard(unittest.TestCase):
                 "docs/handoff/2026-05-04-good.md",
                 "docs/other/2026-05-04-stray.md",
             ]
-            with mock.patch.object(hmb, "_run", self._fake_run(enumerated=enumerated)):
+            with mock.patch.object(hmb, "_run", self._fake_run(enumerated=enumerated)), \
+                    mock.patch.object(hmb, "_run_bytes", return_value=(1, b"")):
                 r = collect_handoff_multibranch(root)
 
             kinds = _kinds(r)
@@ -466,7 +471,8 @@ class TestUnexpectedPrefixGuard(unittest.TestCase):
                 "docs/handoff/2026-05-04-good.md",
                 "docs/handoff/2026-05-05-also-good.md",
             ]
-            with mock.patch.object(hmb, "_run", self._fake_run(enumerated=enumerated)):
+            with mock.patch.object(hmb, "_run", self._fake_run(enumerated=enumerated)), \
+                    mock.patch.object(hmb, "_run_bytes", return_value=(1, b"")):
                 r = collect_handoff_multibranch(root)
 
             self.assertEqual(_kinds(r).count(_UNEXPECTED_PREFIX), 0,
@@ -729,6 +735,10 @@ class TestCrossFileConsumers(unittest.TestCase):
         relative path. Both values come from the same track, and keeping them
         apart is precisely what this change is about. Do not delete (c) for
         "not being red on the baseline" — it locks "must not change".
+        The fixture keeps origin/<branch> one commit AHEAD of HEAD (comment at the
+        publish step): since the head-reachable short-circuit, a remote whose head
+        HEAD already contains is cleared with ONE `merge-base --is-ancestor` probe
+        and never reaches the per-track path this test pins.
         """
         import scan
 
@@ -737,6 +747,13 @@ class TestCrossFileConsumers(unittest.TestCase):
             _write(root, "archive/2026-05-09-session-end.md",
                    _frontmatter("session-end-20260509"))
             branch = _publish(tmp)
+            # origin/<branch> must NOT be contained in HEAD here (docstring): the
+            # remote moves one commit ahead — an unrelated file; the handoff, and with
+            # it the track row, stays as published above — and HEAD stays where it is.
+            (root / "README.md").write_text("# the remote moves on\n", encoding="utf-8")
+            _commit(tmp, "remote moves on")
+            _publish_ref(tmp)
+            _git(tmp, "reset", "-q", "--hard", "HEAD~1")
 
             tracks_data = collect_handoff_multibranch(root).data
             git_data = {"current_branch": branch, "detached_head": False}

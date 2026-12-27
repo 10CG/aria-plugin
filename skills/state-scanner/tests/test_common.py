@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from collectors._common import _run
+from collectors._common import _decode_like_run, _run, _run_bytes
 
 
 class TestRunUtf8Encoding(unittest.TestCase):
@@ -250,6 +250,104 @@ class TestNonInteractiveGitContract(unittest.TestCase):
             )
         self.assertNotEqual(rc, 0)
         self.assertNotEqual(rc, 124, "hit the subprocess deadline = it hung, not failed fast")
+
+
+class TestRunBytes(unittest.TestCase):
+    """`_run_bytes` — the byte-mode sibling of `_run`, for output whose framing is in
+    bytes (`git cat-file --batch` sizes every object in bytes)."""
+
+    def test_stdout_comes_back_as_the_original_bytes(self):
+        # Invalid UTF-8 must NOT be turned into U+FFFD here: a byte count taken from
+        # the framing would no longer line up with the decoded text.
+        rc, out = _run_bytes(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'\\xff\\xfeOK\\n')",
+            ],
+            Path("."),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, b"\xff\xfeOK\n")
+
+    def test_input_bytes_reach_stdin(self):
+        rc, out = _run_bytes(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().upper())",
+            ],
+            Path("."),
+            input_bytes=b"a\nb\n",
+        )
+        self.assertEqual((rc, out), (0, b"A\nB\n"))
+
+    def test_stdin_is_closed_when_nothing_is_passed_in(self):
+        # Same non-interactive contract as `_run`: without input_bytes the child sees
+        # EOF at once instead of a terminal that may wait for somebody.
+        rc, out = _run_bytes(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(repr(sys.stdin.read()).encode())",
+            ],
+            Path("."),
+        )
+        self.assertEqual((rc, out), (0, b"''"))
+
+    def test_exit_code_is_returned_and_an_empty_stdout_is_empty(self):
+        rc, out = _run_bytes([sys.executable, "-c", "import sys; sys.exit(7)"], Path("."))
+        self.assertEqual((rc, out), (7, b""))
+
+    def test_command_not_found_returns_127(self):
+        self.assertEqual(
+            _run_bytes(["this-command-definitely-does-not-exist-xyz123"], Path(".")),
+            (127, b""),
+        )
+
+    def test_call_shape_matches_the_run_contract(self):
+        proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"ab", stderr=None)
+        with mock.patch("collectors._common.subprocess.run", return_value=proc) as m:
+            _run_bytes(["git", "status"], Path("."), timeout=7)
+            _run_bytes(["git", "status"], Path("."), timeout=7, input_bytes=b"q")
+        no_input, with_input = (c.kwargs for c in m.call_args_list)
+        for kw in (no_input, with_input):
+            self.assertEqual(kw["env"]["LC_ALL"], "C")
+            self.assertEqual(kw["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(kw["stderr"], subprocess.DEVNULL, "stderr is discarded")
+            self.assertEqual(kw["stdout"], subprocess.PIPE)
+            self.assertEqual(kw["timeout"], 7)
+            self.assertNotIn("text", kw, "byte mode: no decoding")
+            self.assertNotIn("encoding", kw, "byte mode: no decoding")
+        self.assertEqual(no_input["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("input", no_input)
+        self.assertEqual(with_input["input"], b"q")
+        self.assertNotIn("stdin", with_input, "`input=` opens its own pipe")
+
+    def test_returns_the_process_stdout_untouched(self):
+        proc = subprocess.CompletedProcess(args=[], returncode=3, stdout=b"xy", stderr=None)
+        with mock.patch("collectors._common.subprocess.run", return_value=proc):
+            self.assertEqual(_run_bytes(["git", "status"], Path(".")), (3, b"xy"))
+
+
+class TestDecodeLikeRun(unittest.TestCase):
+    """`_decode_like_run` must hand back exactly what `_run` returns for the same
+    bytes — the batch read passes its result on as text through it, so the batch
+    and the per-file path cannot disagree."""
+
+    PAYLOAD = b"a\r\nb\rc \xff\xfe\nlast line without newline"
+
+    def test_equals_what_run_returns_for_the_same_bytes(self):
+        rc, stdout, _ = _run(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(%r)" % self.PAYLOAD],
+            Path("."),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(_decode_like_run(self.PAYLOAD), stdout)
+
+    def test_crlf_and_lone_cr_become_lf_and_invalid_bytes_become_replacement_characters(self):
+        self.assertEqual(_decode_like_run(self.PAYLOAD),
+                         "a\nb\nc \ufffd\ufffd\nlast line without newline")
 
 
 if __name__ == "__main__":
